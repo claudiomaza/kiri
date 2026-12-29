@@ -14,11 +14,13 @@ sudo kiri node enable --yes
 
 `kiri node enable` writes `node = true` in `/etc/kiri/cri.toml` and installs the systemd drop-in (`/etc/systemd/system/kiri.service.d/node.conf`) setting `KillMode=process`, `RestartPreventExitStatus=78`, and `ManagedOOMPreference=omit`, so per-pod `kiri-keeper` processes survive daemon upgrades and restarts without restarting running pods.
 
-4. Point kubelet (`kubeadm`, `k3s`, `k0s`, or standalone kubelet) at Kiri's CRI socket:
+4. Point kubelet (`kubeadm`, `k3s`, `RKE2`, `k0s`, `MicroK8s`, AWS EKS custom AMI / nodeadm, or standalone kubelet) at Kiri's CRI socket:
 
-- **k3s**: `k3s server --container-runtime-endpoint=unix:///run/kiri/cri.sock`
-- **k0s**: `k0s controller --single --cri-socket remote:unix:///run/kiri/cri.sock` (or `k0s worker --cri-socket remote:unix:///run/kiri/cri.sock`)
 - **kubeadm**: `kubeadm init --cri-socket=unix:///run/kiri/cri.sock` (or `criSocket: unix:///run/kiri/cri.sock` in `InitConfiguration`/`JoinConfiguration`)
+- **k3s**: `k3s server --container-runtime-endpoint=unix:///run/kiri/cri.sock`
+- **RKE2**: `container-runtime-endpoint: unix:///run/kiri/cri.sock` in `/etc/rancher/rke2/config.yaml`
+- **k0s**: `k0s controller --single --cri-socket remote:unix:///run/kiri/cri.sock` (or `k0s worker --cri-socket remote:unix:///run/kiri/cri.sock`)
+- **AWS EKS (`nodeadm` / custom kubelet)**: set `containerRuntimeEndpoint: unix:///run/kiri/cri.sock` in `KubeletConfiguration` (or `--container-runtime-endpoint=unix:///run/kiri/cri.sock`)
 
 Verify runtime readiness and advertised features:
 
@@ -26,17 +28,87 @@ Verify runtime readiness and advertised features:
 sudo crictl -r unix:///run/kiri/cri.sock info
 ```
 
-## Using Cilium as CNI (kubeadm, k3s, k0s)
+## Node Configuration (`/etc/kiri/cri.toml`)
 
-Kiri CRI supports Cilium on Linux hosts (tested with Cilium 1.20 on `k0s` / Kubernetes 1.37), including eBPF TCX datapath, L3/L4 and L7 Envoy NetworkPolicy, `kubeProxyReplacement=true` (cgroup v2 socket-LB), eBPF masquerading (`bpf.masquerade=true`), and zero-restart Kiri daemon upgrades while Cilium pods stay running.
+All Linux node runtime settings live in `/etc/kiri/cri.toml`:
+
+```toml
+node = true
+
+# Optional: custom kubelet --root-dir (for example NVMe instance storage on EKS
+# or a relocated kubelet). Automatically allows CSI raw block volumes under
+# <kubelet_root>/ and defaults seccomp_root to <kubelet_root>/seccomp.
+# Standard distro paths (/var/lib/kubelet, /var/lib/k0s/kubelet,
+# /var/lib/rancher/k3s/agent/kubelet, /var/lib/rancher/rke2/agent/kubelet,
+# /var/snap/microk8s/common/var/lib/kubelet) are built in.
+# kubelet_root = "/mnt/kubelet"
+
+# Optional: explicit Localhost seccomp profile root (overrides <kubelet_root>/seccomp).
+# seccomp_root = "/var/lib/kubelet/seccomp"
+
+# Optional: custom CNI paths (defaults: /etc/cni/net.d and /opt/cni/bin).
+# cni_conf_dir = "/etc/cni/net.d"
+# cni_bin_dirs = "/opt/cni/bin"
+
+# Optional: extra trusted Localhost seccomp roots (for example Security Profiles Operator).
+# [[seccomp_trusted_root]]
+# path = "/var/lib/security-profiles-operator"
+# owners = [0, 65535]
+```
+
+## Using Cilium as CNI (kubeadm, k3s, RKE2, k0s, AWS EKS)
+
+Kiri CRI supports Cilium across standard Linux Kubernetes distributions and cloud nodes (live-tested with Cilium 1.20 on both `k3s` and `k0s` / Kubernetes 1.37), including eBPF TCX datapath, L3/L4 and L7 Envoy NetworkPolicy, `kubeProxyReplacement=true` (cgroup v2 socket-LB), eBPF masquerading (`bpf.masquerade=true`), CNI chaining (such as AWS VPC CNI + Cilium), and zero-restart Kiri daemon upgrades while Cilium pods stay running.
 
 ### Prerequisites
 
 - Linux kernel with eBPF and cgroup v2 (`stat -fc %T /sys/fs/cgroup` prints `cgroup2fs`).
 - `bpffs` mounted at `/sys/fs/bpf` (if not already mounted: `sudo mount -t bpf bpf /sys/fs/bpf`).
-- If using `k0s` with `Localhost` seccomp profiles, set `seccomp_root = "/var/lib/k0s/kubelet/seccomp"` in `/etc/kiri/cri.toml`.
+- If kubelet uses a non-default `--root-dir` (for example `k0s`'s `/var/lib/k0s/kubelet` or an EKS NVMe volume `/mnt/kubelet`) and pods use `Localhost` seccomp profiles or CSI raw block volumes, set `kubelet_root = "<path>"` in `/etc/kiri/cri.toml`.
 
-### Example: k0s + Cilium
+### kubeadm + Cilium
+
+```sh
+sudo kubeadm init --cri-socket=unix:///run/kiri/cri.sock --skip-phases=addon/kube-proxy
+cilium install \
+  --set kubeProxyReplacement=true \
+  --set k8sServiceHost=<API_SERVER_IP> \
+  --set k8sServicePort=6443 \
+  --set bpf.masquerade=true
+cilium status --wait
+```
+
+(Omit `--skip-phases=addon/kube-proxy` and `kubeProxyReplacement=true` to keep kube-proxy.)
+
+### k3s + Cilium
+
+```sh
+curl -sfL https://get.k3s.io | sh -s - \
+  --container-runtime-endpoint=unix:///run/kiri/cri.sock \
+  --flannel-backend=none \
+  --disable-network-policy \
+  --disable-kube-proxy
+
+KUBECONFIG=/etc/rancher/k3s/k3s.yaml cilium install \
+  --set kubeProxyReplacement=true \
+  --set k8sServiceHost=<NODE_IP> \
+  --set k8sServicePort=6443 \
+  --set bpf.masquerade=true
+KUBECONFIG=/etc/rancher/k3s/k3s.yaml cilium status --wait
+```
+
+### RKE2 + Cilium
+
+In `/etc/rancher/rke2/config.yaml`:
+
+```yaml
+container-runtime-endpoint: unix:///run/kiri/cri.sock
+cni: cilium
+# Optional for kube-proxy-less Cilium:
+# disable-kube-proxy: true
+```
+
+### k0s + Cilium
 
 1. Configure `k0s` to delegate CNI networking to Cilium (`/etc/k0s/k0s.yaml`):
 
@@ -60,7 +132,7 @@ sudo k0s install controller --single -c /etc/k0s/k0s.yaml --cri-socket remote:un
 sudo k0s start
 ```
 
-3. Install Cilium (standard or kube-proxy-less):
+3. Install Cilium:
 
 ```sh
 sudo k0s kubeconfig admin > ~/.kube/config
@@ -70,7 +142,22 @@ cilium install
 cilium status --wait
 ```
 
-Cilium installs `/opt/cni/bin/cilium-cni` and `/etc/cni/net.d/05-cilium.conflist` (backing up prior configs as `*.cilium_bak`, which Kiri ignores). Kiri automatically reloads `cilium-cni` when Cilium upgrades the binary in place even if `05-cilium.conflist` is unchanged, and honors `CAP_SYS_ADMIN` / `CAP_BPF` / `CAP_PERFMON` / `CAP_SYSLOG` under `RuntimeDefault` seccomp.
+### AWS EKS + Cilium (ENI Mode or AWS VPC CNI Chaining)
+
+Kiri's CNI implementation supports both Cilium deployment models on EKS worker nodes:
+
+- **Cilium ENI native mode** (replaces `aws-node`):
+  ```sh
+  cilium install --set eni.enabled=true --set ipam.mode=eni \
+    --set egressMasqueradeInterfaces=eth0 --set routingMode=native
+  ```
+- **AWS VPC CNI chaining mode** (keeps `aws-node` IPAM and chains `aws-cni` -> `cilium-cni` -> `portmap` via `10-aws.conflist` with verbatim `prevResult` forwarding):
+  ```sh
+  cilium install --set cni.chainingMode=aws-cni --set cni.exclusive=false \
+    --set enableIPv4Masquerade=false --set routingMode=native
+  ```
+
+Cilium installs `/opt/cni/bin/cilium-cni` and `/etc/cni/net.d/05-cilium.conflist` (backing up prior configs as `*.cilium_bak`, which Kiri ignores) or chains into an existing `.conflist`. Kiri automatically reloads any CNI plugin binary when upgraded in place even if the `.conflist` file is unchanged, and honors `CAP_SYS_ADMIN` / `CAP_BPF` / `CAP_PERFMON` / `CAP_SYSLOG` under `RuntimeDefault` seccomp.
 
 ## Supported Kubernetes CRI Features (Tested Through Kubernetes 1.37)
 
@@ -88,7 +175,7 @@ Cilium installs `/opt/cni/bin/cilium-cni` and `/etc/cni/net.d/05-cilium.conflist
 - **Container Device Interface (CDI `cdi_devices`)**:
   - Loads JSON CDI specs from `/etc/cdi` and `/var/run/cdi` (override with `KIRI_CDI_SPEC_DIRS`), merges spec-level and device-level environment variables, device nodes, bind mounts, and `additionalGids` from both `cdi_devices` and `cdi.k8s.io/*` annotations.
   - Rejects world-writable CDI directories/files and refuses host-executed CDI hooks by policy.
-- **Devices and CSI raw block volumes**: Supports renamed device paths and unprivileged CSI raw block volumes under `/var/lib/kubelet/` and `/var/lib/k0s/kubelet/`.
+- **Devices and CSI raw block volumes**: Supports renamed device paths and unprivileged CSI raw block volumes under standard Linux kubelet roots (`/var/lib/kubelet`, `/var/lib/k0s/kubelet`, `/var/lib/rancher/k3s/agent/kubelet`, `/var/lib/rancher/rke2/agent/kubelet`, `/var/snap/microk8s/common/var/lib/kubelet`) plus any custom `kubelet_root` configured in `/etc/kiri/cri.toml`.
 - **Mandatory Access Control (AppArmor and SELinux)**:
   - **AppArmor** (Ubuntu/Debian): Loads `kiri-default` and honors CRI `RuntimeDefault`, `Unconfined`, and `Localhost` profiles.
   - **SELinux Enforcing** (Fedora/RHEL/Rocky with `container-selinux`): Assigns unique MCS pairs per pod sandbox, inherits the pod MCS context across all containers in a pod, supports `:Z` / `selinux_relabel` with `EROFS` tolerance on read-only mounts, skips `:Z` relabeling for unconfined privileged containers, and automatically labels unpacked lower layers under `/var/lib/kiri/layers` with `system_u:object_r:container_ro_file_t:s0`.

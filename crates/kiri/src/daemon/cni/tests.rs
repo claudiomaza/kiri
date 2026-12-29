@@ -275,3 +275,36 @@ fn cri_toml_names_the_dirs() {
     let s = Settings::new(|_| None, toml.string("cni_conf_dir"), toml.string("cni_bin_dirs"));
     assert_eq!((s.conf_dir, s.bin_dirs), (PathBuf::from("/var/lib/rancher/k3s/agent/etc/cni/net.d"), vec![PathBuf::from("/var/lib/rancher/k3s/data/current/bin")]));
 }
+
+#[test]
+fn aws_vpc_cni_cilium_chaining_and_mid_chain_binary_upgrade() {
+    use std::os::unix::fs::MetadataExt;
+    const AWS_CILIUM_CHAIN: &str = r#"{
+        "cniVersion": "0.4.0",
+        "name": "aws-cni",
+        "disableCheck": true,
+        "plugins": [
+            {"type": "aws-cni", "vethPrefix": "eni", "mtu": "9001"},
+            {"type": "cilium-cni", "chaining-mode": "aws-cni"},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}
+        ]
+    }"#;
+    let n = Node::new("aws-cilium-chain");
+    n.file("etc/cni/net.d/10-aws.conflist", AWS_CILIUM_CHAIN, 0o644);
+    n.bins("opt/cni/bin", &["aws-cni", "cilium-cni", "portmap"]);
+    let cni = n.cni("etc/cni/net.d", &["opt/cni/bin"]);
+
+    let net1 = cni.network().unwrap();
+    assert_eq!(net1.conf.name, "aws-cni");
+    assert_eq!(net1.conf.version, "0.4.0");
+    assert!(net1.conf.disable_check);
+    assert_eq!(kinds(&net1), ["aws-cni", "cilium-cni", "portmap"]);
+    let cilium_ino1 = net1.plugins[1].file.metadata().unwrap().ino();
+
+    // Upgrading only the middle plugin (cilium-cni) in place reloads the chain without touching 10-aws.conflist.
+    let staged = n.file("opt/cni/bin/.cilium-cni.new", "#!/bin/sh\necho upgraded-chain\n", 0o755);
+    fs::rename(&staged, &net1.plugins[1].path).unwrap();
+    let net2 = cni.network().unwrap();
+    assert!(!Arc::ptr_eq(&net1, &net2));
+    assert_ne!(net2.plugins[1].file.metadata().unwrap().ino(), cilium_ino1);
+}
