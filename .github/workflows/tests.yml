@@ -107,7 +107,15 @@ jobs:
           fi
           git show HEAD^1:scripts/ci/check-pr-gates.py > "$RUNNER_TEMP/check-pr-gates.py" 2>/dev/null \
             || cp scripts/ci/check-pr-gates.py "$RUNNER_TEMP/check-pr-gates.py"
-          python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          if grep -q -- '--changed' "$RUNNER_TEMP/check-regressions.py"; then
+            set -- --repo "$PWD" --changed HEAD^1 HEAD
+            if grep -q -- '--require-prefix' "$RUNNER_TEMP/check-regressions.py"; then
+              set -- "$@" --require-prefix 'crates/kiri/src/ui/compose.rs::'
+            fi
+            python3 -I "$RUNNER_TEMP/check-regressions.py" "$@"
+          else
+            python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          fi
           set -- --repo "$PWD" --base HEAD^1 --head HEAD
           if [ "$NO_REGRESSION" = true ]; then
             set -- "$@" --skip-issue-check
@@ -191,6 +199,27 @@ jobs:
           # (mknod, mounts and namespaces need root, as in the guest).
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
+      # The window's Compose regressions run the docker CLI and Compose offline.
+      # Install the exact Linux versions Kiri bundles (verified against their
+      # SHA-256s in crates/kiri/src/cli_pins.rs), matching windows-build and
+      # mac-build, rather than relying on the runner image's older Compose v2.
+      - name: The docker CLI and Compose Kiri ships
+        shell: bash
+        run: |
+          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
+          read -r dv dsum <<< "$(pin LINUX_DOCKER_CLI)"
+          read -r cv csum <<< "$(pin LINUX_COMPOSE)"
+          [ -n "$dsum" ] && [ -n "$csum" ] || { echo "could not read the pins from cli_pins.rs"; exit 1; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-$dv.tgz"
+          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-linux-x86_64"
+          echo "$dsum  docker.tgz" | sha256sum -c
+          echo "$csum  compose" | sha256sum -c
+          mkdir -p bin "$HOME/.docker/cli-plugins"
+          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
+          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          bin/docker --version && bin/docker compose version
       - name: Linux window build and Compose regressions
         shell: bash
         run: |
@@ -201,7 +230,8 @@ jobs:
           # The regular workspace tests omit the Linux window. Run its
           # registered Compose checks offline, including the Unix pipe cases.
           # A removed, ignored or renamed test must not silently run zero times.
-          mapfile -t checks < <(sed -n 's|^crates/kiri/src/ui/compose\.rs::\([[:alnum:]_]*\)\t.*|ui::compose::tests::\1|p' tests/regressions.tsv)
+          python3 tests/lib/check-regressions.py --repo "$PWD" --list-prefix 'crates/kiri/src/ui/compose.rs::' > "$RUNNER_TEMP/compose-checks.txt"
+          mapfile -t checks < <(sed 's|^crates/kiri/src/ui/compose\.rs::|ui::compose::tests::|' "$RUNNER_TEMP/compose-checks.txt")
           (( ${#checks[@]} > 0 )) || { echo "No Compose regressions registered"; exit 1; }
           log="$RUNNER_TEMP/compose-tests.log"
           cargo test --locked -p kiri --features window --tests -- --exact "${checks[@]}" --format pretty --color never | tee "$log"
@@ -256,8 +286,10 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
-      - name: Build and unit tests on Windows
+      - name: Build and unit tests on Windows (kiri-win and kiri)
         run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+      - name: Unit tests on Windows (kiri-image)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
 
   mac-build:
     needs: scope
@@ -358,7 +390,7 @@ jobs:
           done < "$RUNNER_TEMP/changed.txt"
           exit $fail
       - name: The regressions table names checks that exist
-        run: python3 tests/lib/check-regressions.py
+        run: python3 tests/lib/check-regressions.py --require-prefix 'crates/kiri/src/ui/compose.rs::'
       - name: Pull request gates
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
